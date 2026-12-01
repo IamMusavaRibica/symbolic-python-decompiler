@@ -149,7 +149,7 @@ class ExceptionMixin:
         st.emit(ast.Try(body=body.stmts or [ast.Pass()], handlers=[], orelse=[],
                         finalbody=final.stmts or [ast.Pass()]))
         if after is TERMINATED and fb.terminal is not None:
-            st.extent = fb.terminal.offset  # [dead-code]
+            st.anchor = fb.terminal  # [dead-code]
         return after
 
     # -- try / except --------------------------------------------------------------------
@@ -255,7 +255,7 @@ class ExceptionMixin:
                       for h in handlers],
             orelse=orelse, finalbody=[]))
         if join is None and self._handlers_end is not None:
-            st.extent = self._handlers_end.offset  # [dead-code]
+            st.anchor = self._handlers_end  # [dead-code]
         return join if join is not None else TERMINATED
 
     def dead_try_join(self, node, handlers, after_body, ctx):
@@ -318,7 +318,7 @@ class ExceptionMixin:
             cleanup = HandlerCleanupBlock(name)
             if name is not None:
                 # the body is wrapped in a try/finally that unbinds the name
-                end = cleanup.clear_name(node.jump) if node.opname == 'SETUP_FINALLY' else None
+                end = cleanup.clear_name(self, node.jump) if node.opname == 'SETUP_FINALLY' else None
                 if end is None or end.opname != 'RERAISE':
                     raise DecompileError('unsupported except clause', node)
                 node = node.next

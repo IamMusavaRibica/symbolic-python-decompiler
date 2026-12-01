@@ -35,7 +35,9 @@ class FBlock:
         """Match the code that leaves this block early, starting at ``node``.
 
         Returns the node after it, None when ``node`` does not start that code,
-        or TERMINATED when the clean-up code itself never completes.
+        or TERMINATED when the clean-up code itself never completes.  The
+        instructions matched are stepped over with ``walker.follow`` /
+        ``walker.step``, which record them as the jump statement's chain.
         """
         raise NotImplementedError
 
@@ -62,15 +64,15 @@ class LoopBlock(FBlock):
         if not self.is_for:
             return node
         if preserve_tos:
-            node = follow(node, 'ROT_TWO')
-        return follow(node, 'POP_TOP')
+            node = walker.follow(node, 'ROT_TWO')
+        return walker.follow(node, 'POP_TOP')
 
 
 class TryExceptBlock(FBlock):
     """TRY_EXCEPT: the body of a try statement that has except clauses."""
 
     def unwind(self, walker, node, preserve_tos):
-        return follow(node, 'POP_BLOCK')
+        return walker.follow(node, 'POP_BLOCK')
 
 
 class FinallyTryBlock(FBlock):
@@ -91,7 +93,7 @@ class FinallyTryBlock(FBlock):
         self.copy_ends = set()
 
     def unwind(self, walker, node, preserve_tos):
-        node = follow(node, 'POP_BLOCK')
+        node = walker.follow(node, 'POP_BLOCK')
         if node is None:
             return None
         return walker.skip_finally_copy(self, node)
@@ -102,8 +104,8 @@ class FinallyEndBlock(FBlock):
 
     def unwind(self, walker, node, preserve_tos):
         if preserve_tos:
-            return follow(node, 'ROT_FOUR', 'POP_TOP', 'POP_TOP', 'POP_TOP', 'ROT_FOUR', 'POP_EXCEPT')
-        return follow(node, 'POP_TOP', 'POP_TOP', 'POP_TOP', 'POP_EXCEPT')
+            return walker.follow(node, 'ROT_FOUR', 'POP_TOP', 'POP_TOP', 'POP_TOP', 'ROT_FOUR', 'POP_EXCEPT')
+        return walker.follow(node, 'POP_TOP', 'POP_TOP', 'POP_TOP', 'POP_EXCEPT')
 
 
 class WithBlock(FBlock):
@@ -113,22 +115,22 @@ class WithBlock(FBlock):
         self.is_async = is_async
 
     def unwind(self, walker, node, preserve_tos):
-        node = follow(node, 'POP_BLOCK')
+        node = walker.follow(node, 'POP_BLOCK')
         if preserve_tos:
-            node = follow(node, 'ROT_TWO')
-        return self.call_exit(node)
+            node = walker.follow(node, 'ROT_TWO')
+        return self.call_exit(walker, node)
 
-    def call_exit(self, node):
+    def call_exit(self, walker, node):
         """``__exit__(None, None, None)`` and discarding its result."""
         if node is None or node.opname != 'LOAD_CONST' or node.argval is not None:
             return None
-        node = follow(node, 'LOAD_CONST', 'DUP_TOP', 'DUP_TOP')
+        node = walker.follow(node, 'LOAD_CONST', 'DUP_TOP', 'DUP_TOP')
         if node is None or node.opname != 'CALL_FUNCTION' or node.arg != 3:
             return None
-        node = node.next
+        node = walker.step(node)
         if self.is_async:
-            node = follow(node, 'GET_AWAITABLE', 'LOAD_CONST', 'YIELD_FROM')
-        return follow(node, 'POP_TOP')
+            node = walker.follow(node, 'GET_AWAITABLE', 'LOAD_CONST', 'YIELD_FROM')
+        return walker.follow(node, 'POP_TOP')
 
 
 class HandlerCleanupBlock(FBlock):
@@ -139,25 +141,25 @@ class HandlerCleanupBlock(FBlock):
 
     def unwind(self, walker, node, preserve_tos):
         if self.name:
-            node = follow(node, 'POP_BLOCK')
+            node = walker.follow(node, 'POP_BLOCK')
         if preserve_tos:
-            node = follow(node, 'ROT_FOUR')
-        node = follow(node, 'POP_EXCEPT')
+            node = walker.follow(node, 'ROT_FOUR')
+        node = walker.follow(node, 'POP_EXCEPT')
         if self.name:
-            node = self.clear_name(node)
+            node = self.clear_name(walker, node)
         return node
 
-    def clear_name(self, node):
+    def clear_name(self, walker, node):
         """``name = None; del name``"""
         if node is None or node.opname != 'LOAD_CONST' or node.argval is not None:
             return None
-        node = node.next
+        node = walker.step(node)
         if node is None or not node.opname.startswith('STORE_') or node.argval != self.name:
             return None
-        node = node.next
+        node = walker.step(node)
         if node is None or not node.opname.startswith('DELETE_') or node.argval != self.name:
             return None
-        return node.next
+        return walker.step(node)
 
 
 class Ctx:
@@ -200,7 +202,7 @@ class Ctx:
 
 class State:
     """The symbolic machine state while a block is being parsed."""
-    __slots__ = ('stack', 'stmts', 'ctx', 'pending', 'implicit_end', 'extent')
+    __slots__ = ('stack', 'stmts', 'ctx', 'pending', 'implicit_end', 'anchor')
 
     def __init__(self, stack: list, ctx: Ctx):
         self.stack = stack
@@ -208,9 +210,10 @@ class State:
         self.ctx = ctx
         #: the block reached the implicit 'return None' that ends a module or class body
         self.implicit_end = False
-        #: [dead-code] offset where the statement that just terminated ends in layout, when its
-        #: construct knows (a try statement's closing RERAISE): its dead continuation hangs off its own code
-        self.extent = None
+        #: [dead-code] the last instruction, in layout, of the compound statement that just terminated
+        #: (a try statement's closing RERAISE, a loop's end jump): the unreachable code written after
+        #: the statement hangs off it.  Set by the construct's parser before returning TERMINATED.
+        self.anchor: Optional[InstructionNode] = None
         #: (target, value) pairs of a tuple assignment compiled without building the tuple
         self.pending: List[Tuple[ast.expr, ast.expr]] = []
 
@@ -229,9 +232,20 @@ class State:
         self.stmts.append(stmt)
 
 
+class Jump(list):
+    """The statements a block exit stands for (``break``, ``continue``, ``return <constant>``),
+    with the clean-up chain that spells them: the instructions matched by the frame blocks'
+    ``unwind`` between the exit and where control goes.  The unreachable code written after
+    the statement hangs off the last instruction of the chain."""
+
+    def __init__(self, stmts, chain=()):
+        super().__init__(stmts)
+        self.chain: List[InstructionNode] = list(chain)
+
+
 class Block:
     """The result of parsing a block."""
-    __slots__ = ('stmts', 'exit', 'stack', 'implicit')
+    __slots__ = ('stmts', 'exit', 'stack', 'implicit', 'last')
 
     def __init__(self, stmts: List[ast.stmt], exit: Optional[InstructionNode], stack: list, implicit: bool = False):
         self.stmts = stmts
@@ -240,6 +254,10 @@ class Block:
         self.stack = stack
         #: terminated by reaching the implicit end of a module or class body, not by a statement
         self.implicit = implicit
+        #: the last instruction of the block in flow order: the one dispatched last, or the one whose
+        #: edge entered the block when it has none.  A jump statement's dead continuation hangs off
+        #: the last instruction of its chain, or off this one when the chain is empty.
+        self.last: Optional[InstructionNode] = None
 
     @property
     def terminated(self) -> bool:

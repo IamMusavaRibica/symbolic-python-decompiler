@@ -622,7 +622,7 @@ class ControlMixin:
         target = fb.break_target
         if normal_exit is None:
             # no way out except 'break'
-            st.extent = fb.end_offset  # [dead-code]
+            st.anchor = self.jump_source(fb.header, fb.end_offset)  # [dead-code] the loop's end jump
             orelse: list = []
             if self.graph.dead_code and target is not None:
                 # [dead-code] 'while True: ... else: X': X can never run; it is laid out between

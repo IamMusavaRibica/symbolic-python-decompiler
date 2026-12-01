@@ -44,7 +44,7 @@ from decompiler.errors import DecompileError, SyntheticLoop
 from decompiler.graph.analysis import GraphAnalysis
 from decompiler.graph.builder import build_graph
 from decompiler.graph.node import FALSE, JUMP, TRUE, InstructionNode, OP_SPIN
-from decompiler.py39.context import (TERMINATED, Block, Ctx, FinallyTryBlock, LoopBlock, State)
+from decompiler.py39.context import (TERMINATED, Block, Ctx, FinallyTryBlock, Jump, LoopBlock, State)
 from decompiler.py39.control import ControlMixin
 from decompiler.py39.definitions import DefinitionMixin
 from decompiler.py39.exceptions import ExceptionMixin
@@ -73,6 +73,12 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         # handlers is never a statement (dead when a bare 'except:' precedes it)
         self._dead_claimed = {entry for _, entry in self.graph.dead_entries if entry.opname == 'RERAISE'}
         self._dead_no_claim = False  # [dead-code] the block ended at the loop's own back jump
+        #: the instructions ``follow`` / ``step`` are recording (a jump statement's chain), or None
+        self._chain: Optional[List[InstructionNode]] = None
+        #: (block depth, chain) of the simple statement that terminated the block being parsed at that
+        #: depth, when one was recorded (a compound statement that terminates has no single chain)
+        self._last_chain = None
+        self._block_depth = 0
         # [dead-code] the function's implicit 'return None' when it is unreachable: it belongs to the
         # function body, not to whatever nested block ends just before it
         self.implicit_end = None
@@ -135,24 +141,34 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         return out
 
     # -- blocks --------------------------------------------------------------
-    def parse_block(self, start: InstructionNode, stack: list, ctx: Ctx, entering: bool = False) -> Block:
+    def parse_block(self, start: InstructionNode, stack: list, ctx: Ctx, entering: bool = False,
+                    entered_from: Optional[InstructionNode] = None) -> Block:
         """Parse statements from ``start`` until the block's boundary.
 
         ``entering`` says that ``start`` is the head of the loop this block is
         the body of, so reaching it the first time is neither a stop nor a new
-        loop.
+        loop.  ``entered_from`` is the instruction whose edge led to ``start``
+        (``Block.last`` when the block dispatches nothing).
         """
         st = State(list(stack), ctx)
         node = start
         first = entering
         statement = (node, list(st.stack), 0)  # where the current statement started
         last = None
+        dispatched = None
+        depth = self._block_depth
+
+        def done(block: Block) -> Block:
+            block.last = dispatched if dispatched is not None else entered_from
+            self._block_depth = depth
+            return block
+
         while True:
             if node is None:
                 if self.graph.dead_code and last is not None and last.dead:
                     # [dead-code] unreachable code at the very end of the code object: the compiler
                     # adds no implicit return behind a block that already returned
-                    return Block(st.stmts, None, st.stack, True)
+                    return done(Block(st.stmts, None, st.stack, True))
                 raise DecompileError('control flow runs off the end of the code')
             last = node
             # [dead-code] a POP_BLOCK followed (after the clean-up code) by unreachable code is not the
@@ -161,17 +177,21 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                 and node.opname in ('POP_BLOCK', 'POP_EXCEPT') and self.copy_has_dead_continuation(node, ctx)                 and (len(self.analysis.forward_preds(node)) == 1
                      or all(self.analysis.dominates(ctx.start, p) for p in self.analysis.forward_preds(node)))
             if not jump_copy and self.at_boundary(node, st, first):
-                return Block(st.stmts, node, st.stack)
+                return done(Block(st.stmts, node, st.stack))
             if st.depth == 0:
                 statement = (node, list(st.stack), len(st.stmts))
             if node.dead:
                 self._dead_claimed.add(node)  # [dead-code] reached by flow: not a continuation any more
+            dispatched = node
+            self._last_chain = None
+            self._block_depth += 1
             try:
                 if jump_copy:
                     jump = self.resolve_jump(node, ctx)
                     if jump is None:
                         raise DecompileError('cannot tell where control goes from here', node)
                     st.stmts.extend(jump)
+                    self._last_chain = (self._block_depth, jump.chain, not isinstance(jump[-1], ast.Return))
                     result = TERMINATED
                 else:
                     result = self.dispatch(node, st, first)
@@ -188,11 +208,21 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             first = False
             if result is None and self.graph.dead_code and st.depth == 0 and node.threaded                     and ctx.loop is not None and node.next is ctx.loop.header and self.explicit_continue(node, ctx.loop):
                 st.emit(ast.Continue())  # [dead-code]
+                self._last_chain = (self._block_depth, [node], True)
                 result = TERMINATED
             if result is TERMINATED:
-                extent, st.extent = st.extent, None  # [dead-code]
+                anchor, st.anchor = st.anchor, None  # [dead-code]
                 if self.graph.dead_code and not self._dead_no_claim:  # [dead-code]
-                    continuation = self.dead_continuation(statement[0], ctx, extent=extent)
+                    # the chain of the simple statement that terminated (return, raise, a resolved
+                    # jump), or the closing instruction a compound statement handed over
+                    chain, own_jump = None, False
+                    if self._last_chain and self._last_chain[0] == self._block_depth:
+                        _, chain, own_jump = self._last_chain
+                    elif node.opname in ('RETURN_VALUE', 'RAISE_VARARGS', 'RERAISE'):
+                        chain = [node]
+                    elif anchor is not None:
+                        chain = [anchor]
+                    continuation = self.continuation_of(chain, ctx, own_jump)
                     while continuation is not None and continuation.dead and continuation.jump is statement[0]                             and continuation.opname in ('JUMP_ABSOLUTE', 'JUMP_FORWARD'):
                         # a loop's own back jump, dead because the body's last jump was threaded
                         # past it: what follows it is the code after the loop
@@ -216,7 +246,7 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                         # there, and the construct reads where the epilogue goes (at the top level
                         # there is no such construct: the epilogue was nobody's continuation)
                         if ctx.fblocks:
-                            return Block(st.stmts, continuation, st.stack, st.implicit_end)
+                            return done(Block(st.stmts, continuation, st.stack, st.implicit_end))
                         continuation = None
                     if continuation is not None:
                         # parsed tentatively: a fragment of unreachable clean-up code that is not a
@@ -230,9 +260,9 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                             tail = None
                         if tail is not None:
                             st.stmts.extend(tail.stmts)
-                            return Block(st.stmts, tail.exit, tail.stack, tail.implicit)
+                            return done(Block(st.stmts, tail.exit, tail.stack, tail.implicit))
                 self._dead_no_claim = False
-                return Block(st.stmts, None, st.stack, st.implicit_end)
+                return done(Block(st.stmts, None, st.stack, st.implicit_end))
             node = node.next if result is None else result
 
     def copy_has_dead_continuation(self, node: InstructionNode, ctx: Ctx) -> bool:
@@ -331,10 +361,26 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                     work.append(entry)  # a dead jump anchors the region behind it
         return False
 
-    @staticmethod
-    def follow_dead_jumps(node):
+    def follow(self, node: Optional[InstructionNode], *opnames: str) -> Optional[InstructionNode]:
+        """The node after ``node`` and the instructions named, which must follow in that order;
+        None otherwise.  The instructions stepped over are recorded as the current chain."""
+        for opname in opnames:
+            if node is None or node.opname != opname:
+                return None
+            node = self.step(node)
+        return node
+
+    def step(self, node: InstructionNode) -> Optional[InstructionNode]:
+        """``node.next``, recording ``node`` as part of the current chain."""
+        if self._chain is not None:
+            self._chain.append(node)
+        return node.next
+
+    def follow_dead_jumps(self, node):
         """[dead-code] A dead unconditional jump stands for where it goes."""
         while node is not None and node is not TERMINATED and node.dead and node.opname in ('JUMP_ABSOLUTE', 'JUMP_FORWARD'):
+            if self._chain is not None:
+                self._chain.append(node)  # the region behind the jump hangs off it
             node = node.jump
         return node
 
@@ -443,33 +489,35 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             node = node.next
         return None
 
-    def dead_continuation(self, head: InstructionNode, ctx: Ctx, claim: bool = True,
-                          extent: Optional[int] = None) -> Optional[InstructionNode]:
-        """[dead-code] The unreachable code that follows the statement starting at ``head``, if any.
-
-        The statement that ended the block consists of nodes ``head`` dominates; the
-        dead region hanging off the first such node (in layout order) is the code
-        the author wrote after the jump statement.
-        """
-        dominates = self.analysis.dominates
-        toplevel = ctx.start is self.graph.entry
-        # the statement ends, in layout, where the first live node it does not dominate begins
-        # (the else clause of its if, the next statement after a shared join): what hangs off
-        # later anchors belongs to later statements, however the dominance reads
-        limit = min((n.offset for n in self.graph.nodes
-                     if not n.dead and not n.is_pseudo and n.offset > head.offset and not dominates(head, n)),
-                    default=None)
-        candidates = [entry for anchor, entry in self.graph.dead_entries
-                      if entry not in self._dead_claimed and anchor.offset >= head.offset and dominates(head, anchor)
-                      and (limit is None or anchor.offset < limit)
-                      and (extent is None or anchor.offset <= extent)
-                      and (toplevel or entry is not self.implicit_end)]
-        if not candidates:
+    def continuation_of(self, chain: Optional[List[InstructionNode]], ctx: Ctx,
+                        own_jump: bool = False) -> Optional[InstructionNode]:
+        """[dead-code] The unreachable code written after the statement whose chain this is, claimed:
+        the region hanging off the chain's last instruction in layout order (a return statement's
+        own RETURN_VALUE when the optimizer duplicated it into the copies; the statement's own jump
+        when the chain ended in a raise and left it standing).  None without a chain."""
+        if not chain:
             return None
-        entry = min(candidates, key=lambda n: n.offset)
-        if claim:
-            self._dead_claimed.add(entry)
-        return entry
+        anchor = max(chain, key=lambda n: n.offset)
+        continuation = anchor.dead_next
+        if own_jump and continuation is not None and continuation.dead and not list(anchor.successors()) \
+                and continuation.opname in ('JUMP_ABSOLUTE', 'JUMP_FORWARD'):
+            # the statement's own jump, dead because the chain ended in a raise (a finally copy):
+            # the code written after the statement follows it
+            anchor, continuation = continuation, continuation.dead_next
+        if continuation is None or continuation in self._dead_claimed or (
+                continuation is self.implicit_end and ctx.start is not self.graph.entry):
+            return None  # (the function's own end is nobody's continuation but the top level's)
+        self._dead_claimed.add(continuation)
+        return continuation
+
+    def jump_source(self, target: InstructionNode, offset: int) -> Optional[InstructionNode]:
+        """[dead-code] The instruction the unreachable code behind the unconditional jump at ``offset``
+        (to ``target``) hangs off: the jump itself when it is a dead node, else the instruction whose
+        fall-through was threaded through it."""
+        node = self.graph.node_at(offset)
+        if node is not None and node.dead:
+            return node
+        return next((p for p, _ in target.preds if p.threaded and p.threaded_via == offset), None)
 
     def parse_branch(self, start: InstructionNode, owners, stack: list, ctx: Ctx) -> Block:
         """Parse the block entered through the edges coming from ``owners`` only.
@@ -477,9 +525,12 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         When ``start`` can also be reached from elsewhere it is not part of
         the branch: the branch is empty and ``start`` is its exit.
         """
+        entered_from = max(owners, key=lambda n: n.offset) if owners else None
         if start in ctx.stops or not self.owned(start, owners) or self.behind_loop(start, ctx):
-            return Block([], start, list(stack))
-        return self.parse_block(start, stack, ctx.evolve(start=start))
+            block = Block([], start, list(stack))
+            block.last = entered_from
+            return block
+        return self.parse_block(start, stack, ctx.evolve(start=start), entered_from=entered_from)
 
     def explicit_continue(self, node: InstructionNode, loop) -> bool:
         """[dead-code] ``node`` flows to the loop header through a jump of its own: the 'continue'
@@ -599,13 +650,18 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             if fb is None or not fb.is_loop:
                 return None
             if node is fb.header:
-                return [ast.Continue()]
+                return Jump([ast.Continue()])
             if fb.is_for:
                 return None
             if fb.break_target is None and node not in fb.nodes:
                 fb.break_target = node
-            return [ast.Break()] if node is fb.break_target else None
-        return self._resolve(node, len(ctx.fblocks) - 1, ctx, False, entry=True)
+            return Jump([ast.Break()]) if node is fb.break_target else None
+        saved, self._chain = self._chain, []
+        try:
+            stmts = self._resolve(node, len(ctx.fblocks) - 1, ctx, False, entry=True)
+        finally:
+            chain, self._chain = self._chain, saved
+        return None if stmts is None else Jump(stmts, chain)
 
     def _resolve(self, node, index: int, ctx: Ctx, past_loop: bool, after_copy=None, entry: bool = False):
         """``after_copy``: ``node`` follows an inlined finally body, whose nodes these are
@@ -629,6 +685,8 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             if node.opname == 'LOAD_CONST' and node.next is not None and node.next.opname == 'RETURN_VALUE' \
                     and unshared and len(node.next.preds) == 1 \
                     and self.kind in ('function', 'lambda', 'comprehension'):
+                self.step(node)
+                self.step(node.next)  # (the return's own instructions end the chain)
                 return [self.make_return(self.const(node.argval))]
             return None
         fb = ctx.fblocks[index]
@@ -701,7 +759,10 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         block.exit = None
         if self.graph.dead_code:
             # [dead-code] the unreachable statements written after the jump statement
-            continuation = self.dead_continuation(exit, ctx)
+            chain = list(jump.chain) if isinstance(jump, Jump) else []
+            if not chain and block.last is not None and any(s is exit for _, s in block.last.successors()):
+                chain.append(block.last)  # (no clean-up: the jump follows the block's last instruction)
+            continuation = self.continuation_of(chain, ctx, own_jump=not isinstance(jump[-1], ast.Return))
             if continuation is not None and continuation.opname not in BLOCK_END_OPS:
                 # (a region that starts with clean-up code is the epilogue of the construct the
                 # jump left, not statements; see handler_epilogue)
@@ -753,16 +814,22 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
     def try_return(self, node: InstructionNode, st: State) -> bool:
         """``return <value>``: the value is on the stack and the clean-up code of every frame block follows."""
         current = node
-        for fb in reversed(st.ctx.fblocks):
-            current = fb.unwind(self, current, True)
-            if current is None:
-                return False
-            if current is TERMINATED:
-                break
-        else:
-            if current.opname != 'RETURN_VALUE':
-                return False
+        saved, self._chain = self._chain, []
+        try:
+            for fb in reversed(st.ctx.fblocks):
+                current = fb.unwind(self, current, True)
+                if current is None:
+                    return False
+                if current is TERMINATED:
+                    break
+            else:
+                if current.opname != 'RETURN_VALUE':
+                    return False
+                self._chain.append(current)
+        finally:
+            chain, self._chain = self._chain, saved
         st.emit(self.make_return(st.pop()))
+        self._last_chain = (self._block_depth, chain, False)
         return True
 
     def skip_finally_copy(self, fb: FinallyTryBlock, start: InstructionNode):
@@ -776,8 +843,6 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         """
         fb.copy_nodes = set()
         fb.copy_ends = set()
-        if fb.terminal is None:
-            return TERMINATED
         seen = {}
         work = [(fb.entry, start)]
         found = None
@@ -789,7 +854,11 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                 # the copy's own business), and stand for where they go
                 fb.copy_nodes.add(copy)
                 copy = copy.jump
-            if canon is fb.terminal:
+            if canon is fb.terminal or (fb.terminal is None and not list(canon.successors())):
+                # (a finally body that never completes: the copies end where the canonical one does)
+                if fb.terminal is None:
+                    fb.copy_ends.add(copy)
+                    continue
                 fb.copy_ends.add(copy)
                 if found is None:
                     found = copy
@@ -832,6 +901,8 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             self._dead_claimed.update(entry for anchor, entry in self.graph.dead_entries
                                       if (anchor in fb.copy_nodes and anchor.next is not found)
                                       or (anchor in returns and anchor is not own))
+        if self._chain is not None:
+            self._chain.extend(n for n in fb.copy_nodes | fb.copy_ends if n is not TERMINATED and n is not found)
         return found if found is not None else TERMINATED
 
     @staticmethod
