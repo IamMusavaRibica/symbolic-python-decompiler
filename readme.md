@@ -97,7 +97,7 @@ layout, and the comparison must not care.
 
 State of things: the standard library of 3.9 round-trips completely (641 files, 19 873 code objects), and so do
 sympy, django, sqlalchemy, twisted, botocore, pygments, astroid and jedi (82 543 code objects in the
-installed versions; the same eight round-trip completely in dead-code mode too, 22 of them with a note). The CPython test
+installed versions; the same eight round-trip completely in dead-code mode too, 18 of them with a note). The CPython test
 suite round-trips completely as well (43 183 code objects).
 
 ## Unreachable code (experimental, off by default)
