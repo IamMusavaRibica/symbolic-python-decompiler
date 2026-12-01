@@ -121,6 +121,8 @@ that definition saying so (`--check` and the corpus tool report these separately
 their dead epilogues (`POP_BLOCK`, `POP_EXCEPT`, the jump over the handlers) are sometimes read as statements,
 which either yields a different spelling (`compare: graphs differ`) or no parse (`cannot tell where control
 goes from here`).
+The mode is only checked against the stock compiler: it reproduces what the peephole optimizer leaves behind,
+and the peephole-less interpreter (`-n`) leaves different residue that no real `.pyc` ever has.
 Everything that exists only for this mode is marked `[dead-code]` in the source, so it can be found, fixed
 or removed as one piece; with the option off the decompiler behaves exactly as before.
 

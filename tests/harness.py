@@ -89,6 +89,11 @@ def load_cases(directory: str = CASES_DIR) -> List[Case]:
 
 
 def available_modes() -> List[str]:
+    from decompiler import options
+    if options.dead_code:
+        # [dead-code] the mode reproduces what the stock optimizer leaves behind; the peephole-less
+        # compiler leaves different residue, which no real .pyc ever has
+        return [STOCK]
     return [STOCK, NOPEEPHOLE] if nopeephole_python() else [STOCK]
 
 

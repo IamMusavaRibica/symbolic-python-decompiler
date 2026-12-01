@@ -105,7 +105,6 @@ class ExceptionMixin:
                 # duplicated the return into the copy): the normal exit hangs off it
                 self._dead_claimed.add(region)
                 region = fragment.dead_next
-            logger.debug('try/finally at {}: dead region behind the body {}', node, region)
             if region is not None and region not in self._dead_claimed:
                 if region.opname == 'POP_BLOCK':
                     fb.dead_normal_exit = region
@@ -118,7 +117,6 @@ class ExceptionMixin:
 
         body_ctx = ctx.evolve(start=node.next, push=fb, inside=entry.offset)
         body = self.parse_block(node.next, stack, body_ctx)
-        logger.debug('try/finally at {}: body exit {}, dead normal exit {}, terminal {}', node, body.exit, fb.dead_normal_exit, fb.terminal)
         after = TERMINATED
         self.drop_foreign_epilogue(body, 'POP_BLOCK')
         if body.exit is not None:
@@ -232,6 +230,7 @@ class ExceptionMixin:
                     orelse = block.stmts
             else:
                 join = after_body
+                # [dead-code] an else clause is told from unreachable code behind it or the handlers
                 dead_join = self.dead_try_join(node, handlers, after_body, ctx) if after_body is not None else None
                 if dead_join is not None and dead_join is not after_body:
                     orelse_ctx = ctx.evolve(stops=ctx.stops | {dead_join})
@@ -242,7 +241,6 @@ class ExceptionMixin:
                         orelse = block.stmts
                     # (else: the code after the body is a join other code reaches too, and no jump
                     # statement: the statement ends there after all)
-        logger.debug('try at {}: after_body {}, continuations {}, dead_after {}, fell_through {}, join {}', node, after_body, continuations, [h.dead_after for h in handlers], fell_through, join)
         for handler in handlers:
             if handler.after is not None and handler.after is not join:
                 jump = self.resolve_jump(handler.after, ctx, len(handler.after.preds) == 1)

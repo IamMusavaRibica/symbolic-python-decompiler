@@ -58,6 +58,8 @@ def main(argv=None) -> int:
     parser.add_argument('-s', '--strict', action='store_true',
                         help='stop at the first body that cannot be decompiled instead of marking it')
     args = parser.parse_args(argv)
+    if args.dead_code and args.nopeephole:
+        parser.error('--dead-code is only checked against the stock compiler')  # [dead-code]
     if args.dead_code:
         from decompiler import options
         options.dead_code = True

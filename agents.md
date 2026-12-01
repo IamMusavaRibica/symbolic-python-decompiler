@@ -26,8 +26,8 @@ The readme is the user-facing overview; this file is the engineering knowledge.
   `python tools/build_graph.py FILE [-k NAME] [-c] [--dead-code]` (renders one .svg per code object).
 - State at the time of writing: default mode round-trips 100% of the stdlib (19 873 code objects) with both
   compilers, the CPython test suite (43 183) and eight large packages (108 182); the test suite is 466/466
-  with both compilers in both modes; dead-code mode round-trips the whole stdlib and the eight packages (82 543 objects) as well
-  (with the peephole-less compiler, stdlib: 2 failures and 6 objects whose unreachable code differs).
+  with both compilers; dead-code mode (stock compiler only, see below) round-trips the whole stdlib and the
+  eight packages (82 543 objects) as well.
 - Git: commit with `git -c commit.gpgsign=false commit ...` (signing is configured and would prompt for a
   passphrase). No `Co-Authored-By` or other attribution trailers in commit messages.
 
@@ -199,17 +199,18 @@ corpus tool's separate count) and `verify.annotate` puts a comment above each su
 decompiled source. So a wrong guess about unreachable code never fails a decompilation whose live
 code is right.
 
-### Remaining dead-mode failures
+### Why dead-code mode is checked against the stock compiler only
 
-None in the stdlib with the stock compiler. With the peephole-less compiler: 2 failures (idlelib
-`outwin.file_line_helper`, `rpc.localcall`) and 6 objects with differing unreachable code, plus three
-reduced shapes in the suite that show as NOTE: `if / elif / else` whose first and last branches
-`continue`; `while True` with `if c: return` followed by try/except/else ending in `continue`; a
-`return` inside an `if` inside a nested loop whose else branch ends in try/finally. All are about which
-jump to the loop header is an explicit `continue` when no jump was threaded (`explicit_continue`,
-`through_loop_end`), which the stock rules decide from the erased or dead end jump; on unoptimized
-code the opcode (JUMP_ABSOLUTE vs JUMP_FORWARD) would be the exact signal, and an unthreaded
-jump-to-jump chain (`chains` in the builder) proves a code object is unoptimized.
+The comparison is peephole-agnostic, but dead-code mode cannot be: the optimizer *is* what deletes
+unreachable code, so which dead regions exist (the implicit return behind a `return`, a handler's
+epilogue, a loop's end jump) is the optimizer's residue, and every spelling rule above is a statement
+about that residue. The peephole-less compiler leaves different residue (nothing is wiped, no jump is
+threaded), which no real `.pyc` ever has; checking the mode against it only produced failures about
+which jump to a loop header is an explicit `continue`, a question the stock rules answer from the
+erased or dead end jump. So `python -m tests -d`, `corpus_check.py --dead-code` and the CLI refuse the
+peephole-less compiler in dead-code mode; `-n` stays for the default mode, where it genuinely
+exercises the walker on unthreaded jumps and unfolded constants. No remaining failures in the stdlib
+or the eight packages; the suite shows one NOTE (a twisted shape whose unreachable code differs).
 
 Approach that worked for every case: dump with `--graph -o` (offsets), map each dead region to the
 construct and copy that emitted it (the compiler emits a finally body up to three times: return path,

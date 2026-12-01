@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 
-from loguru import logger
 from typing import List, Optional, Set
 
 from decompiler.errors import DecompileError
@@ -397,7 +396,6 @@ class ControlMixin:
                 self.check_missing_loop(body.exit, ctx)
                 self.check_missing_loop(orelse.exit, ctx)
                 raise DecompileError(f'the branches of an if never meet ({body.exit} / {orelse.exit})', cond.last)
-            logger.debug('if at {}: body exit {} -> {}, else exit {} -> {}', cond.last, body.exit, body_jump, orelse.exit, orelse_jump)
             if body_jump is not None and orelse_jump is not None:
                 # Both could be jumps.  The one placed last in the bytecode may just as well be the
                 # way the enclosing statement ends; whoever owns that statement decides.

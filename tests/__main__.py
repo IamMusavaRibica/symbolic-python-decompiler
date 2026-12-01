@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     modes = available_modes()
     if args.m and args.m != 'both':
         if args.m not in modes:
-            print(f'compiler {args.m!r} is not available', file=sys.stderr)
+            print(f'compiler {args.m!r} is not available' + (' in dead-code mode' if args.dead_code else ''), file=sys.stderr)
             return 2
         modes = [args.m]
     cases = [c for c in load_cases() if all(k in c.id for k in args.k)]

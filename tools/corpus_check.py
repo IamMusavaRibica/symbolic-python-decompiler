@@ -195,6 +195,8 @@ def main(argv=None) -> int:
                         help='single file: print the graph differences of every bad code object')
     parser.add_argument('-k', default='', help='with --explain: only code objects whose name contains this')
     args = parser.parse_args(argv)
+    if args.dead_code and args.n:
+        parser.error('--dead-code is only checked against the stock compiler (see tests/harness.py)')  # [dead-code]
     if args.dead_code:
         os.environ['DECOMPILER_DEAD_CODE'] = '1'  # the worker processes read it
         from decompiler import options

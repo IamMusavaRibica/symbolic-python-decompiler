@@ -112,7 +112,7 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                 e.code_name = self.code.co_name
             raise
         if self.graph.dead_code:
-            block.stmts.extend(self.orphan_dead_code(ctx))
+            block.stmts.extend(self.orphan_dead_code(ctx))  # [dead-code] nobody's regions, as 'if False:'
         return block.stmts
 
     def orphan_dead_code(self, ctx: Ctx) -> List[ast.stmt]:
@@ -467,7 +467,6 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         if not candidates:
             return None
         entry = min(candidates, key=lambda n: n.offset)
-        logger.debug('dead region at {} continues the statement at {} (claimed: {})', entry, head, claim)
         if claim:
             self._dead_claimed.add(entry)
         return entry
@@ -479,8 +478,6 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
         the branch: the branch is empty and ``start`` is its exit.
         """
         if start in ctx.stops or not self.owned(start, owners) or self.behind_loop(start, ctx):
-            logger.debug('branch at {} is empty: stop {}, owned {}, behind loop {}', start, start in ctx.stops,
-                         self.owned(start, owners), self.behind_loop(start, ctx))
             return Block([], start, list(stack))
         return self.parse_block(start, stack, ctx.evolve(start=start))
 
