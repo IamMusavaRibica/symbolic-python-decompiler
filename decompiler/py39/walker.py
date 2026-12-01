@@ -315,17 +315,6 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             node = after
         return True
 
-    def handler_epilogue(self, start: InstructionNode, end: Optional[InstructionNode]):
-        """[dead-code] Where the dead epilogue (POP_EXCEPT and a jump) of an except clause that ended
-        in a jump statement leads, when that is live code (the clause then has no continuation);
-        None otherwise.  The clause's code starts at ``start`` and ends before ``end``."""
-        for anchor, entry in self.graph.dead_entries:
-            if entry.opname == 'POP_EXCEPT' and anchor.offset >= start.offset                     and (end is None or anchor.offset < end.offset) and self.analysis.dominates(start, anchor):
-                after = self.follow_dead_jumps(entry.next)
-                if after is not None and after is not TERMINATED and not after.dead:
-                    return after
-        return None
-
     def handler_jumped(self, start: InstructionNode, ctx: Ctx) -> bool:
         """[dead-code] The clean-up chain at ``start`` (an except clause's continuation that resolves
         to a jump statement, just unwound) is followed by the dead epilogue of a handler that jumped:
@@ -465,14 +454,6 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
                     return None  # (the optimizer leaves those two standing: no evidence either)
                 return entry
         return None
-
-    def drop_foreign_epilogue(self, block: Block, expected: str) -> None:
-        """[dead-code] A block that stopped at a dead region which is not its construct's epilogue
-        (``expected``) but the entry of an exception handler (one of a dead copy of a with statement,
-        say) has simply ended; the region is nobody's continuation."""
-        if self.graph.dead_code and block.exit is not None and block.exit.dead and block.exit.opname != expected                 and block.exit.opname in ('WITH_EXCEPT_START', 'DUP_TOP', 'POP_TOP'):
-            self._dead_claimed.add(block.exit)
-            block.exit = None
 
     @staticmethod
     def return_fragment(node: Optional[InstructionNode]) -> Optional[InstructionNode]:
@@ -765,7 +746,7 @@ class Walker(ExpressionMixin, StatementMixin, ControlMixin, ExceptionMixin, Defi
             continuation = self.continuation_of(chain, ctx, own_jump=not isinstance(jump[-1], ast.Return))
             if continuation is not None and continuation.opname not in BLOCK_END_OPS:
                 # (a region that starts with clean-up code is the epilogue of the construct the
-                # jump left, not statements; see handler_epilogue)
+                # jump left, not statements)
                 tail = self.parse_block(continuation, block.stack, ctx.evolve(start=continuation))
                 block.stmts.extend(tail.stmts)
                 block.exit = tail.exit

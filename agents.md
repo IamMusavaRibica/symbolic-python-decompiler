@@ -44,7 +44,7 @@ decompiler/
   graph/
     node.py        InstructionNode, edge labels NEXT/TRUE/FALSE/JUMP (+ DEAD for dead-code mode)
     builder.py     CodeGraph: bytecode -> graph; jumps threaded away; dead phase
-    analysis.py    dominators, forward_preds, natural loops
+    analysis.py    dominators, post-dominators (DominatorTree), forward_preds, natural loops
     compare.py     dump both (after the peephole port) and diff
     dump.py        canonical text dump (DFS numbering); the comparison key
     peephole.py    port of peephole.c
@@ -138,9 +138,18 @@ found, fixed or removed as one piece; with the switch off the decompiler behaves
 
 ### Walker: claiming regions
 
-- `dead_continuation(head, ctx)` claims the lowest-offset unclaimed region anchored at a node dominated by
-  the statement head: that is the code the author wrote after the jump statement. The implicit end of the
-  function is only claimed at the top level. Nodes reached by flow are marked claimed too.
+- Ownership is decided the way the compiler laid the code out: the unreachable code written after a
+  statement hangs off that statement's *last instruction in layout*. For `return` / `raise` that is the
+  terminator; for a jump statement it is the end of its clean-up chain, which the frame blocks' `unwind`
+  methods record as they match it (`walker.follow` / `walker.step`; `skip_finally_copy` adds the inlined
+  copy; `resolve_jump` returns a `Jump`, a list of statements carrying `.chain`). A chain that ends in a
+  raise inside a copy leaves the statement's own jump standing as a dead node: the continuation hangs
+  off that jump. A chain that is empty (a `break` right behind a branch) hangs off `Block.last`, the
+  instruction whose edge entered the block. A compound statement that terminates hands parse_block its
+  closing instruction as `State.anchor` (a try statement's RERAISE, a `while True` loop's end jump via
+  `jump_source`). `continuation_of` turns the chain into the claimed region: `max(chain).dead_next`.
+  There is no search by dominance any more; the implicit end of the function is only claimed at the top
+  level, and nodes reached by flow are marked claimed too.
 - A claimed continuation is parsed *tentatively* (`parse_block` in a try); a fragment that does not parse,
   or runs to the implicit end inside a nested block, is dropped (logged with `-v`). Before parsing, a
   `return_fragment` (`(ROT_TWO|POP_TOP)* RETURN_VALUE`, the rest of a return whose inlined finally jumped
@@ -149,8 +158,6 @@ found, fixed or removed as one piece; with the switch off the decompiler behaves
   stops there and returns it as its exit, and the construct reads where the epilogue goes (handlers:
   `dead_after`; try bodies: `after_body`; with bodies via `unwind` + `follow_dead_jumps`). Constructs that
   consume such an exit claim it. At the top level (no frame blocks) such a region is nobody's.
-- `drop_foreign_epilogue`: a block exit that is a dead handler entry (WITH_EXCEPT_START, DUP_TOP, POP_TOP)
-  rather than the construct's own epilogue means the block simply ended.
 - `skip_finally_copy` claims regions anchored inside the copy (`copy_nodes`, including dead jump nodes it
   stepped over and the divergent clean-up chain of a jump statement leaving the finally body, as far as
   nodes dominated by the copy's start), except the one hanging off the copy's last node (that follows the
@@ -176,8 +183,7 @@ found, fixed or removed as one piece; with the switch off the decompiler behaves
   it as a general `at_boundary` rule was too aggressive.
 - `find_break_target`: when the loop's normal exit is the function end, `break` goes there.
 - try/except: `dead_try_join` decides whether the code after the body is an else clause from where the
-  handlers' dead epilogues go (`Handler.dead_after`, found through `handler_epilogue` even when a nested
-  construct closed the handler's jump) or from unreachable code behind the clause (own only).
+  handlers' dead epilogues go (`Handler.dead_after`) or from unreachable code behind the clause (own only).
   `fell_through`: a handler whose continuation resolves to the loop's own jump fell through, unless
   `handler_jumped` finds its dead POP_EXCEPT epilogue (anchored inside the finally copy its chain ran
   through, or after a dead jump).
@@ -219,17 +225,23 @@ optimizer wipes code after a RETURN_VALUE up to the next jump target, SETUP_FINA
 threads jumps to jumps and turns a threaded JUMP_FORWARD into JUMP_ABSOLUTE), then find which claim or
 spelling rule misreads it. Reduce to a minimal shape first; add it to `tests/cases/torture.py`.
 
-### A direction worth taking: post-dominators
+### Post-dominators, and what layout rules really are
 
-Several dead-mode rules reason about layout (`end_offset`, `behind_loop`, `bound`, "the last jump
-before the dead end jump") to answer one question: *does this node belong to the construct being
-parsed, or to what follows it?*  `analysis.py` has dominators; it does not have post-dominators
-(reverse dominators).  With them, "the code after the loop" is the immediate post-dominator of the
-loop's exits, "the join of an if" is the immediate post-dominator of its branches, and "a jump
-statement" is an edge that leaves a construct without passing through that post-dominator.  Most
-of the layout rules are approximations of those three facts, and layout breaks exactly where the
-stock optimizer erased a jump.  Rebuilding the claiming layer on post-dominators (computed on the
-live graph, dead regions attached afterwards) is the cleanest way to retire the heuristics.
+`analysis.py` computes post-dominators (`postdominates`, `ipdom`): dominators of the reversed live
+graph rooted at a virtual `EXIT` every terminator leads to; an endless loop gets its header attached
+to the exit, one loop at a time, the one furthest downstream first. They are a general facility for
+structural questions ("the join of an if", "the code every path of the loop reaches"). They do *not*
+replace the dead-mode layout rules (`behind_loop`, `bound`, `inside`, `end_offset`, `exit_offset`):
+those decide between spellings whose live graphs are identical (`break` + code after the loop versus
+the same code inside the loop followed by `return`), and only the layout tells them apart, since it is
+the layout that the optimizer's residue depends on. The ownership rules, on the other hand, were
+approximations and are gone (see "claiming regions" above).
+
+Knock-out experiments (disable one helper, run the suite and both corpora in dead mode) showed which
+helpers still carry weight: `closes_with_dead` (55 / 209 objects), `dead_try_join`, `copy_has_dead_continuation`,
+`behind_loop`, `explicit_continue`, `through_loop_end`, `body_jumps_past`, `handler_jumped`,
+`leaves_by_return`; `return_fragment` and `orphan_dead_code` changed nothing in the corpora but are
+kept as semantics (the former is exact, the latter is the requested `if False:` placement).
 
 ## Debugging tips
 

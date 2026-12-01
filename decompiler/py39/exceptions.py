@@ -118,7 +118,6 @@ class ExceptionMixin:
         body_ctx = ctx.evolve(start=node.next, push=fb, inside=entry.offset)
         body = self.parse_block(node.next, stack, body_ctx)
         after = TERMINATED
-        self.drop_foreign_epilogue(body, 'POP_BLOCK')
         if body.exit is not None:
             if body.exit.opname != 'POP_BLOCK':
                 raise DecompileError('unsupported end of a try body', body.exit)
@@ -158,7 +157,6 @@ class ExceptionMixin:
         body_ctx = ctx.evolve(start=node.next, push=TryExceptBlock(), inside=node.jump.offset)
         body = self.parse_block(node.next, stack, body_ctx)
         after_body = None
-        self.drop_foreign_epilogue(body, 'POP_BLOCK')
         if body.exit is not None:
             if body.exit.opname != 'POP_BLOCK':
                 raise DecompileError('unsupported end of a try body', body.exit)
@@ -327,7 +325,6 @@ class ExceptionMixin:
             block = self.parse_block(node, saved, handler_ctx)
             after = None
             dead_after = None
-            self.drop_foreign_epilogue(block, 'POP_EXCEPT')
             if block.exit is not None:
                 after = cleanup.unwind(self, block.exit, False)
                 if after is None:
@@ -340,10 +337,6 @@ class ExceptionMixin:
                     after = self.follow_dead_jumps(after)
                     if not after.dead:
                         dead_after, after = after, None
-            elif self.graph.dead_code:
-                # [dead-code] the clause ended in a jump statement that a nested construct closed
-                # (so its epilogue was not what the block stopped at); the epilogue is still there
-                dead_after = self.handler_epilogue(node, following)
             handlers.append(Handler(exc_type, name, block, after, dead_after))
             if following is None:
                 break  # a bare 'except:' is always the last one
@@ -395,7 +388,6 @@ class ExceptionMixin:
         join = follow(test.true, 'POP_TOP', 'POP_TOP', 'POP_TOP', 'POP_EXCEPT', 'POP_TOP')
         if join is None:
             raise DecompileError('unsupported with statement', node)
-        self.drop_foreign_epilogue(body, 'POP_BLOCK')
         if body.exit is not None:
             after = fb.unwind(self, body.exit, False)
             if self.graph.dead_code and after is not None and after is not TERMINATED:
